@@ -39,10 +39,10 @@ use super::{
 };
 use crate::crd::{
     BootFailure, BootRecord, COND_IDENTITY_VERIFIED, COND_NODE_FOUND, COND_POOL_MEMBERSHIP,
-    COND_POWER_STATE_CONSISTENT, LoginSessions, ManualPowerChange, ManualPowerOnPolicy, NodePowerManagementConfig,
-    NodePowerManagementConfigStatus, NodeScalingPool, Phase, PowerActionRecord, PowerOffMode, PowerOnFailurePolicy,
-    PowerPolicy, PowerState, PowerTarget, ScalingDecision, SleepSupport, effective_boot_timeout,
-    effective_manual_power_on_policy, effective_power_on_failure,
+    COND_POWER_STATE_CONSISTENT, CORDONED_BY_ANNOTATION, LoginSessions, ManualPowerChange, ManualPowerOnPolicy,
+    NodePowerManagementConfig, NodePowerManagementConfigStatus, NodeScalingPool, POWERED_OFF_ANNOTATION, Phase,
+    PowerActionRecord, PowerOffMode, PowerOnFailurePolicy, PowerPolicy, PowerState, PowerTarget, ScalingDecision,
+    SleepSupport, effective_boot_timeout, effective_manual_power_on_policy, effective_power_on_failure,
 };
 use crate::drivers::inband::{self, HostCommand, Probe, SessionProbe};
 use crate::drivers::{Outcome, PowerChain};
@@ -314,6 +314,38 @@ pub fn managed_target(
     desired_target(policy, st)
 }
 
+/// The marks the operator left on a Node when it took the machine down, still
+/// there although the machine is on and Ready: its cordon (`cordoned-by-operator`)
+/// and the `powered-off` marker.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StaleMarks {
+    pub cordon: bool,
+    pub powered_off: bool,
+}
+
+impl StaleMarks {
+    pub fn any(self) -> bool {
+        self.cordon || self.powered_off
+    }
+}
+
+/// Which of its own marks the operator should take back from a Node. Once
+/// the machine is on and its Node Ready they are stale, however it came on: a
+/// manual power-on under `LeaveOn` means "do not power it off", not "keep the
+/// operator's cordon". Only the operator's own: a cordon counts only with the
+/// `cordoned-by-operator` marker, which `cordon` never sets on a Node that
+/// was already cordoned, so a Node a person cordoned stays cordoned.
+pub fn stale_marks(node: &Node, power: PowerState, node_ready: bool) -> StaleMarks {
+    if power != PowerState::On || !node_ready {
+        return StaleMarks::default();
+    }
+    let annotations = node.annotations();
+    StaleMarks {
+        cordon: annotations.contains_key(CORDONED_BY_ANNOTATION),
+        powered_off: annotations.contains_key(POWERED_OFF_ANNOTATION),
+    }
+}
+
 struct Reconciler<'a> {
     mn: &'a NodePowerManagementConfig,
     ctx: &'a Context,
@@ -422,16 +454,7 @@ impl Reconciler<'_> {
     async fn ensure_on(&mut self) -> Result<Duration, Error> {
         let power = self.st.power_state;
         if power == PowerState::On && self.st.node_ready {
-            if let Some(node) = &self.node
-                && uncordon_if_ours(&self.ctx.client, node).await?
-            {
-                info!(node = %self.mn.spec.node_name, "uncordoned node");
-            }
-            if let Some(node) = &self.node
-                && clear_powered_off(&self.ctx.client, node).await?
-            {
-                info!(node = %self.mn.spec.node_name, "cleared powered-off marker (and any out-of-service fence)");
-            }
+            self.take_back_marks().await?;
             if self.st.phase != Phase::On {
                 self.ctx
                     .event(
@@ -1048,6 +1071,50 @@ impl Reconciler<'_> {
         Some(FAST)
     }
 
+    /// Takes back the operator's own cordon and powered-off marker from a
+    /// machine that is on and Ready, whether the operator woke it or a person
+    /// did (see `stale_marks`).
+    async fn take_back_marks(&mut self) -> Result<(), Error> {
+        let Some(node) = self.node.clone() else {
+            return Ok(());
+        };
+        let marks = stale_marks(&node, self.st.power_state, self.st.node_ready);
+        if !marks.any() {
+            return Ok(());
+        }
+        let name = &self.mn.spec.node_name;
+        let what = match (marks.cordon, marks.powered_off) {
+            (true, true) => "uncordoned it and cleared the powered-off marker",
+            (true, false) => "uncordoned it",
+            _ => "cleared the powered-off marker (and any out-of-service fence)",
+        };
+        let why = match &self.st.manual_power_on {
+            Some(on) => format!(
+                "manually powered on at {}; policy {:?}",
+                on.time.format("%H:%M:%SZ"),
+                self.manual_policy
+            ),
+            None => "powered on".to_string(),
+        };
+        let note =
+            format!("{name} is on and Ready ({why}); the operator's own marks were left from taking it down: {what}");
+        if self.ctx.dry_run {
+            info!(nodepowermanagementconfig = %self.mn.name_any(), "dry-run: {note}");
+            return Ok(());
+        }
+        if marks.cordon {
+            uncordon_if_ours(&self.ctx.client, &node).await?;
+        }
+        if marks.powered_off {
+            clear_powered_off(&self.ctx.client, &node).await?;
+        }
+        info!(nodepowermanagementconfig = %self.mn.name_any(), cordon = marks.cordon, powered_off = marks.powered_off, "{note}");
+        self.ctx
+            .event(self.mn, EventType::Normal, "OperatorMarksCleared", note)
+            .await;
+        Ok(())
+    }
+
     /// Without a desired state, only mirror what the interface reports.
     fn observe(&mut self) -> Duration {
         if in_standby(self.st.phase, self.st.standby_since.is_some(), self.st.node_ready) {
@@ -1444,7 +1511,10 @@ pub async fn reconcile(mn: Arc<NodePowerManagementConfig>, ctx: Arc<Context>) ->
         r.observe()
     } else {
         match managed_target(mn.spec.power_policy, &r.st, manual_policy) {
-            None => r.observe(),
+            None => {
+                r.take_back_marks().await?;
+                r.observe()
+            }
             Some(PowerTarget::On) => r.ensure_on().await?,
             Some(PowerTarget::Off) => r.ensure_off().await?,
         }
@@ -1462,6 +1532,75 @@ pub fn error_policy(mn: Arc<NodePowerManagementConfig>, err: &Error, ctx: Arc<Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn node_with(unschedulable: bool, annotations: &[&str]) -> Node {
+        let mut node = Node::default();
+        node.metadata.name = Some("vulpes-zerda".into());
+        node.metadata.annotations = Some(
+            annotations
+                .iter()
+                .map(|k| (k.to_string(), "2026-11-26T03:12:25Z".to_string()))
+                .collect(),
+        );
+        node.spec = Some(k8s_openapi::api::core::v1::NodeSpec {
+            unschedulable: Some(unschedulable),
+            ..Default::default()
+        });
+        node
+    }
+
+    #[test]
+    fn a_manually_powered_on_machine_loses_the_operators_own_cordon() {
+        // Scaled down by the operator (cordoned, marked powered off), then
+        // powered on by hand and Ready: both marks are stale, whatever the
+        // manual power-on policy.
+        let node = node_with(true, &[CORDONED_BY_ANNOTATION, POWERED_OFF_ANNOTATION]);
+        assert_eq!(
+            stale_marks(&node, PowerState::On, true),
+            StaleMarks {
+                cordon: true,
+                powered_off: true
+            }
+        );
+        // Still booting, or off: nothing is taken back yet.
+        assert!(!stale_marks(&node, PowerState::On, false).any());
+        assert!(!stale_marks(&node, PowerState::Off, true).any());
+        assert!(!stale_marks(&node, PowerState::Unknown, true).any());
+    }
+
+    #[test]
+    fn a_node_a_person_cordoned_stays_cordoned() {
+        // Cordoned by hand: no `cordoned-by-operator`, so never uncordoned.
+        let node = node_with(true, &[]);
+        assert!(!stale_marks(&node, PowerState::On, true).any());
+        // Even with the operator's powered-off marker left over, only the
+        // marker goes; the person's cordon stays.
+        let node = node_with(true, &[POWERED_OFF_ANNOTATION]);
+        assert_eq!(
+            stale_marks(&node, PowerState::On, true),
+            StaleMarks {
+                cordon: false,
+                powered_off: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_machine_left_on_under_leave_on_is_observed_but_its_marks_are_taken_back() {
+        // LeaveOn leaves the machine unmanaged (no target) ...
+        let mut st = status(Phase::On, PowerState::On, true);
+        st.manual_power_on = Some(ManualPowerChange {
+            time: Utc::now(),
+            policy: Some(ManualPowerOnPolicy::LeaveOn),
+        });
+        assert_eq!(
+            managed_target(PowerPolicy::Auto, &st, ManualPowerOnPolicy::LeaveOn),
+            None
+        );
+        // ... yet the operator's cordon from the earlier scale down is stale.
+        let node = node_with(true, &[CORDONED_BY_ANNOTATION]);
+        assert!(stale_marks(&node, st.power_state, st.node_ready).cordon);
+    }
 
     #[test]
     fn off_reading_with_live_node_is_inconsistent() {

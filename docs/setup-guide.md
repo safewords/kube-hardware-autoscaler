@@ -52,7 +52,11 @@ Off ──power on──▶ PoweringOn ──node Ready──▶ On ──cordon
 ```
 
 Nodes keep their `Node` objects while powered off. The operator only
-uncordons nodes that it cordoned itself.
+uncordons nodes that it cordoned itself, and it does so as soon as the
+machine is on and its Node Ready, whoever powered it on and whatever the
+`manualPowerOnPolicy`: the cordon and the `powered-off` marker from the
+earlier scale-down are removed (event `OperatorMarksCleared`). A Node a
+person cordoned carries no `cordoned-by-operator` marker and stays cordoned.
 
 ### Safety gates
 
@@ -854,6 +858,9 @@ overlapping pools, the most cautious default applies (`LeaveOn`, then `Adopt`, t
 | `LeaveOn` (default) | Not managed. It's never powered off, isn't counted as booting or towards `maxOnline`, and doesn't hold or block anything. Once its Node is Ready it does count as room for pods evicted from other machines. |
 | `Adopt` | Managed as if its pool had powered it on: normal scale-down, with `holdAfterPowerOnSeconds` counted from the manual power-on. |
 | `PowerOff` | Powered off again after the pool's `manualPowerOnGraceSeconds` (600 s), busy or not. Pods are drained, and `safe-to-evict=false` pods still block. This is for machines that must only ever be on when the autoscaler says so. |
+
+Whatever the policy, a machine powered on by hand is not left cordoned: once its Node is
+Ready, the operator takes back the cordon it set when it last powered the machine off.
 
 `LeaveOn` lasts **only while the machine stays on**. Once it's seen off again (powered off
 by hand, or by its BMC), it's back under normal management and can be woken on demand. To
