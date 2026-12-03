@@ -34,22 +34,24 @@ Three custom resources, all in `hardware-autoscaler.safewords.com/v1alpha1`:
 Two controllers do the work, and they never talk to each other directly. They
 communicate through one field, the machine's `status.scalingDecision`:
 
-```
-                        every 15 s
-  ┌──────────────────────────────────────────────┐
-  │ NodeScalingPool controller ("the planner")   │   reads: unschedulable pods, Nodes,
-  │  - which pods are waiting, which fit where   │          every member's status
-  │  - which machines are idle, can their pods   │
-  │    go elsewhere                              │
-  └───────────────┬──────────────────────────────┘
-                  │ writes  npmc.status.scalingDecision = {pool, target: On|Off, reason}
-                  ▼
-  ┌──────────────────────────────────────────────┐
-  │ NodePowerManagementConfig controller         │   reads: the decision, the Node,
-  │ ("the executor"), every 10-60 s per machine  │          the power interfaces
-  │  - safety gates                              │
-  │  - power on / cordon, drain, power off       │
-  └──────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    subgraph inputs[" "]
+        pods["Unschedulable pods"]
+        nodes["Nodes: labels, taints,<br/>allocatable, Ready"]
+        reqs["PowerRequests"]
+    end
+    planner["<b>NodeScalingPool controller</b> (the planner)<br/>every 15 s, per pool<br/>which pods wait and where they fit;<br/>which machines are idle and where their pods could go"]
+    decision[("npmc.status.scalingDecision<br/>{pool, target: On | Off, reason}")]
+    executor["<b>NodePowerManagementConfig controller</b> (the executor)<br/>every 10-60 s, per machine<br/>safety gates, then power on,<br/>or cordon, drain and power off"]
+    hw["Power interfaces<br/>ipmi, redfish, KVMs, Wake-on-LAN"]
+    pods --> planner
+    nodes --> planner
+    reqs --> planner
+    planner -- writes --> decision
+    decision -- reads --> executor
+    executor -- "PowerOn / PowerOff / ForceOff" --> hw
+    executor -. "status: phase, power,<br/>boot history, probes" .-> planner
 ```
 
 The planner never touches hardware and the executor never decides demand. That
@@ -60,11 +62,26 @@ See [Safety gates](setup-guide.md#safety-gates).
 
 The machine itself moves through these phases (`kubectl get npmc` shows them):
 
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Off
+    Off --> PoweringOn: PowerOn
+    Standby --> PoweringOn: wake
+    PoweringOn --> On: Node Ready
+    PoweringOn --> Off: no sign of life,<br/>power-on released
+    PoweringOn --> BootFailed: not Ready within<br/>bootTimeoutSeconds
+    BootFailed --> On: Node Ready after all
+    BootFailed --> Off: powered off, backed off
+    On --> Draining: scale-down decided,<br/>login check, cordon
+    Draining --> On: drain failed or someone<br/>logged in, uncordon
+    Draining --> PoweringOff: pods gone
+    PoweringOff --> Off: shutdown<br/>(forced after timeout)
+    PoweringOff --> Standby: suspended to RAM
 ```
-Off ──PowerOn──▶ PoweringOn ──Node Ready──▶ On ──cordon──▶ Draining ──pods gone──▶ PoweringOff ──▶ Off
-                     │                                                                  └──▶ Standby (suspend to RAM)
-                     └── not Ready within bootTimeoutSeconds ──▶ BootFailed
-```
+
+`Unknown` (no interface can read the power yet) and `Error` (a power action
+failed; retried) are left out of the diagram.
 
 ## The example cluster
 
@@ -155,6 +172,27 @@ spec:
         - name: encode
           resources:
             requests: { cpu: "10", memory: 24Gi }
+```
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Scheduler
+    participant P as Pool gpu (planner)
+    participant M as npmc worker-1 (executor)
+    participant B as worker-1 BMC
+    participant N as Node worker-1
+    S->>S: 12:00:00 no node fits: PodScheduled=False, Unschedulable
+    P->>P: 12:00:15 pod seen, inside pendingPodGraceSeconds (30): wait
+    P->>P: 12:00:30 fits worker-1 (rank 1), nothing booting
+    P->>M: scalingDecision {pool: gpu, target: On, reason}
+    M->>M: safety gates
+    M->>B: PowerOn via ipmi
+    Note over M: phase PoweringOn
+    B-->>N: machine boots
+    N-->>M: 12:03:05 Node Ready
+    Note over M: phase On, own cordon removed, boot of 154 s recorded
+    S->>N: pod bound to worker-1
 ```
 
 **12:00:00, the scheduler gives up.** No Ready node fits, so the pod gets
@@ -278,6 +316,22 @@ Going back above 50 % at any point resets the timer.
    checking resources, selectors and taints. If one pod has nowhere to go, the
    machine stays: `kept: its pods would not fit elsewhere`.
 
+```mermaid
+flowchart TD
+    u{"utilization below<br/>threshold?"} -- no --> busy["busy; timer reset"]
+    u -- yes --> t{"unneeded for<br/>unneededSeconds?<br/>(at once outside activeHours)"}
+    t -- no --> wait["unneeded since …, eligible at …"]
+    t -- yes --> h{"pool held?<br/>pending pods, booting,<br/>holdAfterPowerOn"}
+    h -- yes --> held["scale-down held (…)"]
+    h -- no --> o{"every other pool<br/>lists it releasable?"}
+    o -- no --> kept1["kept: needed by pool …"]
+    o -- yes --> st{"maxNodesPerStep<br/>left, minOnline met?"}
+    st -- no --> kept2["kept: maxNodesPerStep / minOnline"]
+    st -- yes --> fit{"its pods fit on the<br/>other online nodes?"}
+    fit -- no --> kept3["kept: its pods would not fit elsewhere"]
+    fit -- yes --> off["scalingDecision target: Off"]
+```
+
 All pass, so:
 
 ```yaml
@@ -318,6 +372,20 @@ plus a `ScaleDownSelected` Event.
    - **standby** (S3): an in-band suspend pod. Phase `Standby` once the Node
      goes quiet. Waking takes seconds, not minutes. A machine that won't stay
      asleep falls back to shutdown.
+
+```mermaid
+flowchart LR
+    d["target: Off"] --> l1{"anyone<br/>logged in?"}
+    l1 -- yes --> keep["call off, LoggedIn,<br/>recheck in 5 min"]
+    l1 -- no --> c["cordon<br/>(phase Draining)"] --> e["evict via<br/>Eviction API"]
+    e --> g{"pods gone?"}
+    g -- "blocked past<br/>drainTimeoutSeconds" --> f["uncordon, DrainFailed,<br/>backoff"]
+    g -- yes --> s3{"S3 available<br/>and wanted?"}
+    s3 -- yes --> sb["suspend pod<br/>→ Standby"]
+    s3 -- no --> l2{"logged in<br/>now?"}
+    l2 -- yes --> keep
+    l2 -- no --> sd["graceful off,<br/>forced after timeout<br/>→ Off"]
+```
 
 The Node object stays, cordoned, with its labels and allocatable intact. That
 is how the planner knows what would fit there next time.
@@ -370,6 +438,15 @@ spec:
 - **Both must agree to power it off.** Each pool publishes what it would let go
   (`status.releasable`) and why it keeps the rest (`status.needed`). A pool
   acts only if every other pool selecting the machine lists it as releasable.
+
+```mermaid
+flowchart LR
+    gpu["pool gpu<br/>own rules: idle"] -- "releasable: worker-3" --> w3(("worker-3"))
+    ci["pool ci<br/>own rules: CI job running"] -- "needed: worker-3<br/>busy: utilization 40% >= 10%" --> w3
+    w3 --> r{"every pool<br/>releases it?"}
+    r -- "no: stays on" --> on["on"]
+    r -- "yes, later" --> off["powered off"]
+```
 
 While a CI job runs on `worker-3`, `gpu` ignores the job, so by its own rules
 the machine is idle. But `ci` says:
@@ -469,6 +546,20 @@ spec:
 $ kubectl get pwr -n analytics
 NAME            NODE       PHASE        EXPIRES   AGE
 nightly-batch   worker-3   PoweringOn             4s
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Pending
+    Pending --> Refused: outside activeHours<br/>without override
+    Pending --> PoweringOn: accepted
+    PoweringOn --> Active: Node Ready
+    PoweringOn --> Failed: not Ready in 30 min
+    Active --> Expired: duration over,<br/>or activeHours end
+    Refused --> [*]
+    Failed --> [*]: deleted after 1 h
+    Expired --> [*]: deleted after 1 h
 ```
 
 The pools wake `worker-3` regardless of pending pods, `maxOnline` or

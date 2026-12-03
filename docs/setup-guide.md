@@ -50,10 +50,18 @@ The **NodeScalingPool controller** runs every 15 seconds. It:
 It records each decision in the member's `status.scalingDecision`. The
 **NodePowerManagementConfig controller** carries it out:
 
+```mermaid
+stateDiagram-v2
+    direction LR
+    Off --> PoweringOn: power on
+    PoweringOn --> On: Node Ready (uncordon)
+    On --> Draining: cordon
+    Draining --> PoweringOff: pods evicted
+    PoweringOff --> Off: graceful,<br/>forced after timeout
 ```
-Off ──power on──▶ PoweringOn ──node Ready──▶ On ──cordon──▶ Draining ──pods evicted──▶ PoweringOff ──▶ Off
-                                               (uncordon)               (graceful, forced after timeout)
-```
+
+[How it works](how-it-works.md#the-pieces) has the full diagram, with standby
+and boot failures.
 
 Nodes keep their `Node` objects while powered off. The operator only
 uncordons nodes that it cordoned itself, and it does so as soon as the
