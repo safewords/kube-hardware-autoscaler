@@ -20,6 +20,10 @@ they sit idle.
 
 ## How it works
 
+> For a step-by-step walkthrough with worked examples (bin-packing, the scale-down
+> checks, overlapping pools, strategy scores, a failed boot), see
+> [How it works](how-it-works.md). This section is the summary.
+
 The operator has two custom resources (cluster-scoped, group `hardware-autoscaler.safewords.com/v1alpha1`):
 
 | Resource | Purpose |

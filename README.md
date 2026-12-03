@@ -124,6 +124,8 @@ and `main`:
   the in-band shutdown, suspend, sleep-probe and login-check pods.
 - **Building locally:** `sh hack/build-image.sh`.
 
+**[How it works](docs/how-it-works.md)** walks a pod from unschedulable to a machine powering on, and an idle machine back to off, with the decisions and events at each step.
+
 The **[setup guide](docs/setup-guide.md)** covers:
 - prerequisites and credentials;
 - describing machines and verifying their interfaces;
