@@ -10,7 +10,7 @@
 # (`kube-hardware-autoscaler wake`), and, by default, the in-band shutdown,
 # suspend and sleep-probe pods (`sh -c ...` with nsenter into the host's PID 1
 # namespaces, as root).
-FROM alpine:3.24
+FROM alpine:3.25
 # ca-certificates: the system trust store rustls uses (API server, Redfish,
 #   PiKVM/NanoKVM HTTPS, MQTT over TLS).
 # util-linux-misc: nsenter, for the shutdown/suspend pods (the only reason
