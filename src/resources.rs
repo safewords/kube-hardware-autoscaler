@@ -94,11 +94,26 @@ pub fn pod_extended_requests(pod: &Pod) -> BTreeMap<String, i64> {
             *sum.entry(k).or_default() += v;
         }
     }
+    let mut sidecars: BTreeMap<String, i64> = BTreeMap::new();
+    let mut init_peak: BTreeMap<String, i64> = BTreeMap::new();
     for c in spec.init_containers.iter().flatten() {
-        for (k, v) in of(c) {
-            let e = sum.entry(k).or_default();
-            *e = (*e).max(v);
+        let own = of(c);
+        if is_sidecar(c) {
+            for (k, v) in own {
+                *sum.entry(k.clone()).or_default() += v;
+                *sidecars.entry(k).or_default() += v;
+            }
+        } else {
+            for (k, v) in own {
+                let needed = v + sidecars.get(&k).copied().unwrap_or_default();
+                let e = init_peak.entry(k).or_default();
+                *e = (*e).max(needed);
+            }
         }
+    }
+    for (k, v) in init_peak {
+        let e = sum.entry(k).or_default();
+        *e = (*e).max(v);
     }
     sum.retain(|_, v| *v > 0);
     sum
@@ -113,8 +128,16 @@ pub fn node_allocatable(node: &Node) -> ResourceAmounts {
         .unwrap_or_default()
 }
 
+/// Whether an init container is a sidecar (`restartPolicy: Always`): it keeps
+/// running next to the containers, so its requests add to theirs.
+fn is_sidecar(c: &k8s_openapi::api::core::v1::Container) -> bool {
+    c.restart_policy.as_deref() == Some("Always")
+}
+
 /// Effective resource request of a pod as seen by the scheduler:
-/// max(sum(containers), max(init containers)) + overhead. Counts as one pod.
+/// max(sum(containers) + sum(sidecars), max(init containers)) + overhead, where
+/// an init container counts together with the sidecars started before it.
+/// Counts as one pod.
 pub fn pod_requests(pod: &Pod) -> ResourceAmounts {
     let Some(spec) = pod.spec.as_ref() else {
         return ResourceAmounts {
@@ -135,11 +158,20 @@ pub fn pod_requests(pod: &Pod) -> ResourceAmounts {
         sum.cpu_millis += r.cpu_millis;
         sum.memory_bytes += r.memory_bytes;
     }
+    let mut sidecars = ResourceAmounts::default();
+    let mut init_peak = ResourceAmounts::default();
     for c in spec.init_containers.iter().flatten() {
         let r = req(c);
-        sum.cpu_millis = sum.cpu_millis.max(r.cpu_millis);
-        sum.memory_bytes = sum.memory_bytes.max(r.memory_bytes);
+        if is_sidecar(c) {
+            sidecars.cpu_millis += r.cpu_millis;
+            sidecars.memory_bytes += r.memory_bytes;
+        } else {
+            init_peak.cpu_millis = init_peak.cpu_millis.max(sidecars.cpu_millis + r.cpu_millis);
+            init_peak.memory_bytes = init_peak.memory_bytes.max(sidecars.memory_bytes + r.memory_bytes);
+        }
     }
+    sum.cpu_millis = (sum.cpu_millis + sidecars.cpu_millis).max(init_peak.cpu_millis);
+    sum.memory_bytes = (sum.memory_bytes + sidecars.memory_bytes).max(init_peak.memory_bytes);
     if let Some(overhead) = spec.overhead.as_ref() {
         let o = amounts(overhead);
         sum.cpu_millis += o.cpu_millis;
@@ -213,6 +245,30 @@ mod tests {
         assert_eq!(r.cpu_millis, 1000);
         assert_eq!(r.memory_bytes, 64 * 1024 * 1024);
         assert_eq!(r.pods, 1);
+    }
+
+    #[test]
+    fn pod_requests_add_sidecars() {
+        let gpu = "example.com/gpu";
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "spec": {
+                "containers": [
+                    {"name": "a", "resources": {"requests": {"cpu": "500m", "memory": "2Gi"}, "limits": {gpu: "1"}}}
+                ],
+                "initContainers": [
+                    {"name": "early", "resources": {"requests": {"cpu": "600m"}}},
+                    {"name": "sidecar", "restartPolicy": "Always",
+                     "resources": {"requests": {"cpu": "200m", "memory": "1Gi"}, "limits": {gpu: "1"}}},
+                    {"name": "late", "resources": {"requests": {"cpu": "800m", "memory": "512Mi"}}}
+                ]
+            }
+        }))
+        .unwrap();
+        let r = pod_requests(&pod);
+        // The late init container runs next to the sidecar: 200m + 800m.
+        assert_eq!(r.cpu_millis, 1000);
+        assert_eq!(r.memory_bytes, 3 * 1024 * 1024 * 1024);
+        assert_eq!(pod_extended_requests(&pod).get(gpu), Some(&2));
     }
 
     #[test]
