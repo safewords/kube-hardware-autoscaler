@@ -33,6 +33,8 @@ pub enum Error {
 
 pub struct Context {
     pub client: Client,
+    /// For evictions only, see [`eviction_client`].
+    pub eviction_client: Client,
     pub drivers: DriverContext,
     pub nodes: Store<Node>,
     pub pods: Store<Pod>,
@@ -53,6 +55,15 @@ pub struct Context {
     /// The last warning logged per key, so a standing problem is logged once
     /// rather than on every reconcile.
     pub warned: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// A client that returns a 429 instead of retrying it. An eviction refused by
+/// a PodDisruptionBudget is a 429, which kube's default policy retries up to 15
+/// times with exponential backoff: that keeps the drain inside one call for
+/// minutes, past `drainTimeoutSeconds`, with the node cordoned.
+pub fn eviction_client(mut config: kube::Config) -> kube::Result<Client> {
+    config.default_retry = false;
+    Client::try_from(config)
 }
 
 /// How much the pool autoscaler says about its decisions. Power actions are
@@ -300,6 +311,36 @@ pub async fn uncordon_if_ours(client: &Client, node: &Node) -> Result<bool, Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused eviction must come back at once, so that the drain can move on
+    /// to the other pods and notice its timeout.
+    #[tokio::test]
+    async fn a_refused_eviction_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().fallback(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async {
+                let status = json!({
+                    "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                    "message": "Cannot evict pod as it would violate the pod's disruption budget.",
+                    "reason": "TooManyRequests", "code": 429
+                });
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(status))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = eviction_client(kube::Config::new(url.parse().unwrap())).unwrap();
+        let api: Api<Pod> = Api::namespaced(client, "default");
+        let refused = api.evict("busy", &kube::api::EvictParams::default()).await;
+        assert!(matches!(refused, Err(kube::Error::Api(e)) if e.code == 429));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn merge_diff_only_contains_changes_and_nulls_removals() {

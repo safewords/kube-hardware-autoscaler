@@ -17,7 +17,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use kube_hardware_autoscaler::controller::{
-    Context, DecisionVerbosity, IdentityCache, node_power_management_config, node_scaling_pool, power_request,
+    self, Context, DecisionVerbosity, IdentityCache, node_power_management_config, node_scaling_pool, power_request,
 };
 use kube_hardware_autoscaler::crd::{NodePowerManagementConfig, NodeScalingPool, PowerRequest};
 use kube_hardware_autoscaler::drivers::{self, CATALOG, DriverContext, PowerChain};
@@ -211,7 +211,9 @@ async fn run(
     max_power_request_secs: u64,
     webhook_args: WebhookArgs,
 ) -> anyhow::Result<()> {
-    let client = Client::try_default().await.context("connecting to Kubernetes")?;
+    let config = kube::Config::infer().await.context("connecting to Kubernetes")?;
+    let client = Client::try_from(config.clone()).context("connecting to Kubernetes")?;
+    let eviction_client = controller::eviction_client(config).context("connecting to Kubernetes")?;
     let metrics = Metrics::new();
     tokio::spawn(metrics::serve(metrics_addr, metrics.clone()));
 
@@ -260,6 +262,7 @@ async fn run(
         instance: std::env::var("POD_NAME").ok(),
     };
     let ctx = Arc::new(Context {
+        eviction_client,
         client: client.clone(),
         drivers: driver_context(client.clone(), &args),
         nodes,

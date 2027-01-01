@@ -843,7 +843,8 @@ impl Reconciler<'_> {
                     if pod.metadata.deletion_timestamp.is_some() {
                         continue;
                     }
-                    let api: Api<Pod> = Api::namespaced(self.ctx.client.clone(), &pod.namespace().unwrap_or_default());
+                    let api: Api<Pod> =
+                        Api::namespaced(self.ctx.eviction_client.clone(), &pod.namespace().unwrap_or_default());
                     match api.evict(&pod.name_any(), &EvictParams::default()).await {
                         Ok(_) => info!(pod = %id, node = %node_name, "evicted pod"),
                         Err(kube::Error::Api(e)) if e.code == 404 => {}
